@@ -214,27 +214,67 @@ public sealed class TrayContext : ApplicationContext
     }
 }
 
+public sealed class HotkeySelection
+{
+    public const int PrimaryId = 1;
+    public const int FallbackId = 2;
+    public const int ModAlt = 0x0001;
+    public const int ModControl = 0x0002;
+
+    public int ActiveId { get; private set; }
+
+    public string Label
+    {
+        get
+        {
+            if (ActiveId == PrimaryId) return "Alt+A";
+            if (ActiveId == FallbackId) return "Ctrl+Alt+A";
+            return "\u5feb\u6377\u952e\u88ab\u5360\u7528";
+        }
+    }
+
+    public void Refresh(Func<int, int, bool> tryRegister, Action<int> unregister)
+    {
+        // A running WeChat process does not prove that its hotkey is registered.
+        // Never unregister our working primary hotkey merely to probe it again.
+        if (ActiveId == PrimaryId) return;
+
+        // Probe the preferred hotkey while keeping the fallback working.
+        if (tryRegister(PrimaryId, ModAlt))
+        {
+            if (ActiveId == FallbackId) unregister(FallbackId);
+            ActiveId = PrimaryId;
+            return;
+        }
+
+        // If neither is registered, try the fallback. If both are occupied,
+        // keep ActiveId zero and retry on the next timer tick.
+        if (ActiveId == 0 && tryRegister(FallbackId, ModControl | ModAlt))
+            ActiveId = FallbackId;
+    }
+
+    public void Release(Action<int> unregister)
+    {
+        if (ActiveId != 0) unregister(ActiveId);
+        ActiveId = 0;
+    }
+}
+
 public sealed class HotkeyWindow : NativeWindow, IDisposable
 {
     private const int WM_HOTKEY = 0x0312;
-    private const int MOD_ALT = 0x0001;
-    private const int MOD_CONTROL = 0x0002;
     private const int VK_A = 0x41;
     private readonly TrayContext context;
     private readonly System.Windows.Forms.Timer timer;
-    private int currentModifiers = -1;
-    private bool registered;
+    private readonly HotkeySelection selection = new HotkeySelection();
 
-    public string HotkeyLabel { get; private set; }
+    public string HotkeyLabel { get { return selection.Label; } }
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, int fsModifiers, int vk);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr hWnd);
 
     public HotkeyWindow(TrayContext context)
     {
@@ -249,7 +289,9 @@ public sealed class HotkeyWindow : NativeWindow, IDisposable
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WM_HOTKEY) context.StartCapture();
+        if (m.Msg == WM_HOTKEY && selection.ActiveId != 0 &&
+            m.WParam.ToInt32() == selection.ActiveId)
+            context.StartCapture();
         base.WndProc(ref m);
     }
 
@@ -257,68 +299,18 @@ public sealed class HotkeyWindow : NativeWindow, IDisposable
     {
         timer.Stop();
         timer.Dispose();
-        if (registered) UnregisterHotKey(Handle, 1);
+        selection.Release(id => { UnregisterHotKey(Handle, id); });
         DestroyHandle();
     }
 
     private void RefreshHotkey()
     {
-        int modifiers = IsWeChatLoggedIn() ? (MOD_CONTROL | MOD_ALT) : MOD_ALT;
-        if (modifiers == currentModifiers && registered) return;
-
-        if (registered)
-        {
-            UnregisterHotKey(Handle, 1);
-            registered = false;
-        }
-
-        registered = RegisterHotKey(Handle, 1, modifiers, VK_A);
-        currentModifiers = modifiers;
-        HotkeyLabel = modifiers == (MOD_CONTROL | MOD_ALT) ? "Ctrl+Alt+A" : "Alt+A";
-
-        if (!registered && modifiers == MOD_ALT)
-        {
-            int fallback = MOD_CONTROL | MOD_ALT;
-            registered = RegisterHotKey(Handle, 1, fallback, VK_A);
-            currentModifiers = fallback;
-            HotkeyLabel = "Ctrl+Alt+A";
-        }
-
-        context.UpdateHotkeyText(HotkeyLabel);
-    }
-
-    private bool IsWeChatLoggedIn()
-    {
-        string[] processNames = new string[] {
-            "WeChat",
-            "Weixin",
-            "WeChatApp",
-            "WeChatAppEx",
-            "WXWork",
-            "WXWorkWeb"
-        };
-
-        foreach (string processName in processNames)
-        {
-            Process[] processes = Process.GetProcessesByName(processName);
-            foreach (Process p in processes)
-            {
-                try
-                {
-                    if (!p.HasExited)
-                    {
-                        return true;
-                    }
-                }
-                catch { }
-                finally
-                {
-                    p.Dispose();
-                }
-            }
-        }
-
-        return false;
+        string previousLabel = selection.Label;
+        selection.Refresh(
+            (id, modifiers) => RegisterHotKey(Handle, id, modifiers, VK_A),
+            id => { UnregisterHotKey(Handle, id); });
+        if (previousLabel != selection.Label)
+            context.UpdateHotkeyText(selection.Label);
     }
 }
 
